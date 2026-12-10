@@ -14,17 +14,23 @@
  */
 package io.netty.handler.codec.http2;
 
+import com.aayushatharva.brotli4j.decoder.DecoderJNI;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
+import io.netty.channel.ChannelHandler;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.embedded.EmbeddedChannel;
 import io.netty.handler.codec.ByteToMessageDecoder;
+import io.netty.handler.codec.compression.DecompressionException;
 import io.netty.handler.codec.compression.Brotli;
 import io.netty.handler.codec.compression.BrotliDecoder;
 import io.netty.handler.codec.compression.ZlibCodecFactory;
 import io.netty.handler.codec.compression.ZlibWrapper;
 import io.netty.util.internal.UnstableApi;
+
+import java.nio.ByteBuffer;
+import java.util.List;
 
 import static io.netty.handler.codec.http.HttpHeaderNames.CONTENT_ENCODING;
 import static io.netty.handler.codec.http.HttpHeaderNames.CONTENT_LENGTH;
@@ -48,18 +54,44 @@ public class DelegatingDecompressorFrameListener extends Http2FrameListenerDecor
 
     private final Http2Connection connection;
     private final boolean strict;
+    private final int maxAllocation;
     private boolean flowControllerInitialized;
     private final Http2Connection.PropertyKey propertyKey;
 
     public DelegatingDecompressorFrameListener(Http2Connection connection, Http2FrameListener listener) {
-        this(connection, listener, true);
+        this(connection, listener, true, 0);
+    }
+
+    /**
+     * Create a new instance.
+     *
+     * @param maxAllocation maximum number of decompressed bytes allowed for a single stream before the stream is
+     *                      failed. {@code 0} means no limit. Bounding the decompressed output guards against
+     *                      decompression-bomb attacks (CVE-2026-42587).
+     */
+    public DelegatingDecompressorFrameListener(Http2Connection connection, Http2FrameListener listener,
+                    int maxAllocation) {
+        this(connection, listener, true, maxAllocation);
     }
 
     public DelegatingDecompressorFrameListener(Http2Connection connection, Http2FrameListener listener,
                     boolean strict) {
+        this(connection, listener, strict, 0);
+    }
+
+    /**
+     * Create a new instance.
+     *
+     * @param maxAllocation maximum number of decompressed bytes allowed for a single stream before the stream is
+     *                      failed. {@code 0} means no limit. Bounding the decompressed output guards against
+     *                      decompression-bomb attacks (CVE-2026-42587).
+     */
+    public DelegatingDecompressorFrameListener(Http2Connection connection, Http2FrameListener listener,
+                    boolean strict, int maxAllocation) {
         super(listener);
         this.connection = connection;
         this.strict = strict;
+        this.maxAllocation = checkPositiveOrZero(maxAllocation, "maxAllocation");
 
         propertyKey = connection.newKey();
         connection.addListener(new Http2ConnectionAdapter() {
@@ -111,21 +143,34 @@ public class DelegatingDecompressorFrameListener extends Http2FrameListenerDecor
     protected EmbeddedChannel newContentDecompressor(final ChannelHandlerContext ctx, CharSequence contentEncoding)
             throws Http2Exception {
         if (GZIP.contentEqualsIgnoreCase(contentEncoding) || X_GZIP.contentEqualsIgnoreCase(contentEncoding)) {
-            return new EmbeddedChannel(ctx.channel().id(), ctx.channel().metadata().hasDisconnect(),
-                    ctx.channel().config(), ZlibCodecFactory.newZlibDecoder(ZlibWrapper.GZIP));
+            return newDecompressorChannel(ctx, ZlibCodecFactory.newZlibDecoder(ZlibWrapper.GZIP));
         }
         if (DEFLATE.contentEqualsIgnoreCase(contentEncoding) || X_DEFLATE.contentEqualsIgnoreCase(contentEncoding)) {
             final ZlibWrapper wrapper = strict ? ZlibWrapper.ZLIB : ZlibWrapper.ZLIB_OR_NONE;
             // To be strict, 'deflate' means ZLIB, but some servers were not implemented correctly.
-            return new EmbeddedChannel(ctx.channel().id(), ctx.channel().metadata().hasDisconnect(),
-                    ctx.channel().config(), ZlibCodecFactory.newZlibDecoder(wrapper));
+            return newDecompressorChannel(ctx, ZlibCodecFactory.newZlibDecoder(wrapper));
         }
         if (Brotli.isAvailable() && BR.contentEqualsIgnoreCase(contentEncoding)) {
-            return new EmbeddedChannel(ctx.channel().id(), ctx.channel().metadata().hasDisconnect(),
-              ctx.channel().config(), new BrotliDecoder());
+            if (maxAllocation > 0) {
+                return newDecompressorChannel(ctx, new BoundedBrotliDecoder(maxAllocation));
+            }
+            return newDecompressorChannel(ctx, new BrotliDecoder());
         }
         // 'identity' or unsupported
         return null;
+    }
+
+    /**
+     * Build the per-stream {@link EmbeddedChannel} that performs decompression. When {@code maxAllocation > 0} a
+     * {@link DecompressionLimiter} is appended after the decoder so the total decompressed output is bounded.
+     */
+    private EmbeddedChannel newDecompressorChannel(final ChannelHandlerContext ctx, ChannelHandler decoder) {
+        if (maxAllocation > 0) {
+            return new EmbeddedChannel(ctx.channel().id(), ctx.channel().metadata().hasDisconnect(),
+                    ctx.channel().config(), decoder, new DecompressionLimiter(maxAllocation));
+        }
+        return new EmbeddedChannel(ctx.channel().id(), ctx.channel().metadata().hasDisconnect(),
+                ctx.channel().config(), decoder);
     }
 
     /**
@@ -197,6 +242,35 @@ public class DelegatingDecompressorFrameListener extends Http2FrameListenerDecor
 
     Http2Decompressor decompressor(Http2Stream stream) {
         return stream == null ? null : (Http2Decompressor) stream.getProperty(propertyKey);
+    }
+
+    /**
+     * Inbound handler appended after the decoder inside the per-stream decompression {@link EmbeddedChannel}.
+     * It tracks the cumulative number of decompressed bytes and fails the stream once {@code maxAllocation} is
+     * exceeded. Because the decoders forward their output synchronously through the pipeline, throwing here aborts
+     * the in-progress decompression after at most one extra output chunk, so the bound is enforced without modifying
+     * (or depending on a patched) {@code netty-codec}.
+     */
+    private static final class DecompressionLimiter extends ChannelInboundHandlerAdapter {
+        private final int maxAllocation;
+        private long totalOutputBytes;
+
+        DecompressionLimiter(int maxAllocation) {
+            this.maxAllocation = maxAllocation;
+        }
+
+        @Override
+        public void channelRead(ChannelHandlerContext ctx, Object msg) throws Exception {
+            if (msg instanceof ByteBuf) {
+                totalOutputBytes += ((ByteBuf) msg).readableBytes();
+                if (totalOutputBytes > maxAllocation) {
+                    ((ByteBuf) msg).release();
+                    throw new DecompressionException(
+                            "Decompression buffer has reached maximum size: " + maxAllocation);
+                }
+            }
+            ctx.fireChannelRead(msg);
+        }
     }
 
     /**
@@ -411,6 +485,128 @@ public class DelegatingDecompressorFrameListener extends Http2FrameListenerDecor
             compressed -= consumedCompressed;
 
             return consumedCompressed;
+        }
+    }
+
+    /**
+     * Brotli decoder which fails the stream as soon as the decompressed output would exceed {@code maxAllocation}.
+     * <p>
+     * The {@link BrotliDecoder} of this version collects everything an input buffer decompresses to before it passes
+     * any of it on, so a tiny {@code br} encoded {@code DATA} frame could make it allocate an arbitrary amount of
+     * memory before the {@link DecompressionLimiter} sees a single byte. This decoder checks every chunk produced by
+     * the native decoder against the remaining budget <strong>before</strong> copying it to a {@link ByteBuf}, so no
+     * more than {@code maxAllocation} decompressed bytes are ever allocated for a stream.
+     */
+    private static final class BoundedBrotliDecoder extends ByteToMessageDecoder {
+        private static final int INPUT_BUFFER_SIZE = 8 * 1024;
+
+        private final int maxAllocation;
+        private DecoderJNI.Wrapper decoder;
+        private long produced;
+        private boolean destroyed;
+
+        BoundedBrotliDecoder(int maxAllocation) {
+            this.maxAllocation = maxAllocation;
+        }
+
+        @Override
+        public void handlerAdded(ChannelHandlerContext ctx) throws Exception {
+            decoder = new DecoderJNI.Wrapper(INPUT_BUFFER_SIZE);
+        }
+
+        @Override
+        protected void decode(ChannelHandlerContext ctx, ByteBuf in, List<Object> out) throws Exception {
+            if (destroyed) {
+                // Skip data received after the stream was finished or failed.
+                in.skipBytes(in.readableBytes());
+                return;
+            }
+
+            if (!in.isReadable()) {
+                return;
+            }
+
+            try {
+                for (;;) {
+                    DecoderJNI.Status status = decoder.getStatus();
+                    if (status == DecoderJNI.Status.DONE) {
+                        destroy();
+                        return;
+                    }
+                    if (status == DecoderJNI.Status.OK) {
+                        decoder.push(0);
+                    } else if (status == DecoderJNI.Status.NEEDS_MORE_INPUT) {
+                        if (decoder.hasOutput()) {
+                            out.add(pull(ctx));
+                        }
+
+                        if (!in.isReadable()) {
+                            return;
+                        }
+
+                        ByteBuffer decoderInputBuffer = decoder.getInputBuffer();
+                        decoderInputBuffer.clear();
+                        decoder.push(readBytes(in, decoderInputBuffer));
+                    } else if (status == DecoderJNI.Status.NEEDS_MORE_OUTPUT) {
+                        out.add(pull(ctx));
+                    } else {
+                        throw new DecompressionException("Brotli stream corrupted");
+                    }
+                }
+            } catch (Exception e) {
+                destroy();
+                throw e;
+            }
+        }
+
+        private ByteBuf pull(ChannelHandlerContext ctx) {
+            ByteBuffer nativeBuffer = decoder.pull();
+            int length = nativeBuffer.remaining();
+            if (produced + length > maxAllocation) {
+                // Fail before the output is copied to the heap.
+                throw new DecompressionException("Decompression buffer has reached maximum size: " + maxAllocation);
+            }
+            produced += length;
+            // nativeBuffer actually wraps brotli's internal buffer so we need to copy its content
+            ByteBuf copy = ctx.alloc().buffer(length);
+            copy.writeBytes(nativeBuffer);
+            return copy;
+        }
+
+        private static int readBytes(ByteBuf in, ByteBuffer dest) {
+            int limit = Math.min(in.readableBytes(), dest.remaining());
+            ByteBuffer slice = dest.slice();
+            slice.limit(limit);
+            in.readBytes(slice);
+            dest.position(dest.position() + limit);
+            return limit;
+        }
+
+        private void destroy() {
+            if (!destroyed) {
+                destroyed = true;
+                if (decoder != null) {
+                    decoder.destroy();
+                }
+            }
+        }
+
+        @Override
+        protected void handlerRemoved0(ChannelHandlerContext ctx) throws Exception {
+            try {
+                destroy();
+            } finally {
+                super.handlerRemoved0(ctx);
+            }
+        }
+
+        @Override
+        public void channelInactive(ChannelHandlerContext ctx) throws Exception {
+            try {
+                destroy();
+            } finally {
+                super.channelInactive(ctx);
+            }
         }
     }
 }
